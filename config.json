@@ -1,0 +1,16 @@
+{
+  "assistant_name": "Celline",
+  "wake_word": "dis assistant",
+  "activation_mode": "wake_word",
+  "default_root": "~",
+  "language": "fr-FR",
+  "voice_name": "",
+  "speech_rate": 175,
+  "stt_engine": "speech_recognition",
+  "whisper_model": "base",
+  "listen_timeout": 6,
+  "phrase_time_limit": 10,
+  "safe_delete": true,
+  "log_file": "assistant.log",
+  "database_path": "data/learning.db"
+}
