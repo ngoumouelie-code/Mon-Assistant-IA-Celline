@@ -1,11 +1,14 @@
 from learner import Learner
 
 
-learner = Learner("data/learning.db")
-learner.remember_path("travail", r"C:\Users\moi\Work")
-learner.remember_alias("range", "organise")
-learner.record_success("organize")
+def main() -> None:
+    learner = Learner("learning.db")
+    learner.add_alias("range", "organise")
+    learner.add_alias("classe", "organise")
+    learner.add_preferred_path("mon boulot", r"C:\Work")
+    learner.record_success("command", "organise le dossier téléchargements par type")
+    print("Exemples ajoutés : alias 'range', alias 'classe', chemin 'mon boulot'.")
 
-print(learner.normalize_text("range le dossier téléchargements"))
-print(learner.resolve_path_alias("travail"))
-learner.close()
+
+if __name__ == "__main__":
+    main()

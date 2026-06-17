@@ -6,3 +6,4 @@ data/
 assistant.log
 .env
 .env.*
+!.env.local.example

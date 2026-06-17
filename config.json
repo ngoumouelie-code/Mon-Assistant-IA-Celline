@@ -1,16 +1,25 @@
 {
-  "assistant_name": "Celline",
   "wake_word": "dis assistant",
-  "activation_mode": "wake_word",
+  "natural_triggers": ["bonjour", "salut", "coucou"],
+  "allow_commands_without_wake": true,
+  "voice_enabled": false,
+  "tts_enabled": false,
   "default_root": "~",
+  "stt_engine": "google",
+  "tts_engine": "gtts",
   "language": "fr-FR",
-  "voice_name": "",
-  "speech_rate": 175,
-  "stt_engine": "speech_recognition",
-  "whisper_model": "base",
-  "listen_timeout": 6,
-  "phrase_time_limit": 10,
-  "safe_delete": true,
-  "log_file": "assistant.log",
-  "database_path": "data/learning.db"
+  "confirm_deletion": true,
+  "confirm_bulk_ops": true,
+  "ai_planner": {
+    "enabled": true,
+    "provider": "gemini",
+    "fallback_provider": "ollama",
+    "gemini_model": "gemini-2.0-flash",
+    "gemini_api_key_env": "GEMINI_API_KEY",
+    "ollama_model": "llama3.2",
+    "ollama_base_url": "http://localhost:11434",
+    "timeout": 20
+  },
+  "database_path": "learning.db",
+  "log_file": "assistant.log"
 }

@@ -1,141 +1,153 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
-from collections import Counter
 from pathlib import Path
-from typing import Iterable
+
+logger = logging.getLogger(__name__)
 
 
 class Learner:
-    def __init__(self, db_path: str = "data/learning.db") -> None:
-        self.db_path = Path(db_path).expanduser()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
+    def __init__(self, db_path: str = "learning.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True) if self.db_path.parent != Path(".") else None
         self._init_db()
+        self.aliases = self.get_aliases()
+        self.preferred_paths = self.get_preferred_paths()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path)
 
     def _init_db(self) -> None:
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS user_aliases (
-                alias TEXT PRIMARY KEY,
-                canonical TEXT NOT NULL,
-                hits INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS preferred_paths (
-                alias TEXT PRIMARY KEY,
-                path TEXT NOT NULL,
-                hits INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS command_success (
-                pattern TEXT PRIMARY KEY,
-                successes INTEGER NOT NULL DEFAULT 0,
-                failures INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS failed_commands (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                command TEXT NOT NULL,
-                error TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS corrections (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                original_command TEXT NOT NULL,
-                correction TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            """
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS user_aliases (
+                    alias TEXT PRIMARY KEY,
+                    target TEXT NOT NULL,
+                    usage_count INTEGER DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS preferred_paths (
+                    alias TEXT PRIMARY KEY,
+                    path TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS command_stats (
+                    command_type TEXT,
+                    command_text TEXT,
+                    success_count INTEGER DEFAULT 0,
+                    fail_count INTEGER DEFAULT 0,
+                    PRIMARY KEY (command_type, command_text)
+                );
+                CREATE TABLE IF NOT EXISTS corrections (
+                    original TEXT,
+                    corrected TEXT,
+                    context TEXT,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+
+    def add_alias(self, alias: str, target: str) -> None:
+        alias, target = alias.lower().strip(), target.lower().strip()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_aliases(alias, target, usage_count) VALUES(?, ?, 1)
+                ON CONFLICT(alias) DO UPDATE SET target=excluded.target, usage_count=usage_count+1
+                """,
+                (alias, target),
+            )
+        self.aliases[alias] = target
+
+    def add_preferred_path(self, alias: str, path: str) -> None:
+        alias = alias.lower().strip()
+        resolved = str(Path(path).expanduser())
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO preferred_paths(alias, path) VALUES(?, ?) ON CONFLICT(alias) DO UPDATE SET path=excluded.path",
+                (alias, resolved),
+            )
+        self.preferred_paths[alias] = resolved
+
+    def get_aliases(self) -> dict[str, str]:
+        with self._connect() as conn:
+            return dict(conn.execute("SELECT alias, target FROM user_aliases").fetchall())
+
+    def get_preferred_paths(self) -> dict[str, str]:
+        with self._connect() as conn:
+            return dict(conn.execute("SELECT alias, path FROM preferred_paths").fetchall())
+
+    def remove_alias(self, alias: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM user_aliases WHERE alias = ?", (alias.lower().strip(),))
+        self.aliases = self.get_aliases()
+        return cur.rowcount > 0
+
+    def remove_preferred_path(self, alias: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM preferred_paths WHERE alias = ?", (alias.lower().strip(),))
+        self.preferred_paths = self.get_preferred_paths()
+        return cur.rowcount > 0
+
+    def memory_summary(self) -> str:
+        aliases = self.get_aliases()
+        paths = self.get_preferred_paths()
+        with self._connect() as conn:
+            stats = conn.execute("SELECT COUNT(*), COALESCE(SUM(success_count), 0), COALESCE(SUM(fail_count), 0) FROM command_stats").fetchone()
+        return (
+            f"Mémoire : {len(aliases)} alias, {len(paths)} chemins préférés, "
+            f"{stats[1]} succès et {stats[2]} échecs enregistrés."
         )
-        self.conn.commit()
 
-    def remember_alias(self, alias: str, canonical: str) -> None:
-        self._upsert("user_aliases", alias.lower().strip(), canonical.lower().strip())
+    def stats_summary(self, limit: int = 5) -> str:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT command_text, success_count, fail_count FROM command_stats
+                ORDER BY success_count DESC, fail_count ASC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        if not rows:
+            return "Aucune statistique de commande pour le moment."
+        return "Commandes fréquentes : " + " ; ".join(f"{cmd} ({ok} succès, {ko} échecs)" for cmd, ok, ko in rows)
 
-    def remember_path(self, alias: str, path: str) -> None:
-        self._upsert("preferred_paths", alias.lower().strip(), str(Path(path).expanduser()))
+    def improve_command(self, command: str) -> str:
+        improved = f" {command.lower().strip()} "
+        for alias, target in sorted(self.aliases.items(), key=lambda item: len(item[0]), reverse=True):
+            improved = improved.replace(f" {alias} ", f" {target} ")
+        return " ".join(improved.split())
 
-    def _upsert(self, table: str, key: str, value: str) -> None:
-        value_col = "canonical" if table == "user_aliases" else "path"
-        self.conn.execute(
-            f"""
-            INSERT INTO {table} (alias, {value_col}) VALUES (?, ?)
-            ON CONFLICT(alias) DO UPDATE SET
-                {value_col}=excluded.{value_col},
-                hits=hits+1,
-                updated_at=CURRENT_TIMESTAMP
-            """,
-            (key, value),
-        )
-        self.conn.commit()
+    def record_success(self, command_type: str, command_text: str) -> None:
+        self._record(command_type, command_text, "success_count")
 
-    def normalize_text(self, text: str) -> str:
-        normalized = f" {text.lower().strip()} "
-        for row in self.conn.execute("SELECT alias, canonical FROM user_aliases ORDER BY hits DESC"):
-            normalized = normalized.replace(f" {row['alias']} ", f" {row['canonical']} ")
-        return " ".join(normalized.split())
+    def record_failure(self, command_type: str, command_text: str) -> None:
+        self._record(command_type, command_text, "fail_count")
 
-    def resolve_path_alias(self, text: str) -> str:
-        value = text.strip().strip('"').strip("'")
-        row = self.conn.execute(
-            "SELECT path FROM preferred_paths WHERE alias=? ORDER BY hits DESC",
-            (value.lower(),),
-        ).fetchone()
-        if row:
-            self.conn.execute("UPDATE preferred_paths SET hits=hits+1 WHERE alias=?", (value.lower(),))
-            self.conn.commit()
-            return row["path"]
-        return value
+    def _record(self, command_type: str, command_text: str, field: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO command_stats(command_type, command_text, {field}) VALUES(?, ?, 1)
+                ON CONFLICT(command_type, command_text) DO UPDATE SET {field}={field}+1
+                """,
+                (command_type, command_text[:500]),
+            )
 
-    def record_success(self, pattern: str) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO command_success(pattern, successes) VALUES(?, 1)
-            ON CONFLICT(pattern) DO UPDATE SET successes=successes+1, updated_at=CURRENT_TIMESTAMP
-            """,
-            (pattern,),
-        )
-        self.conn.commit()
+    def record_correction(self, original: str, corrected: str, context: str = "") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO corrections(original, corrected, context) VALUES(?, ?, ?)",
+                (original, corrected, context),
+            )
 
-    def record_failure(self, pattern: str, command: str, error: str) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO command_success(pattern, failures) VALUES(?, 1)
-            ON CONFLICT(pattern) DO UPDATE SET failures=failures+1, updated_at=CURRENT_TIMESTAMP
-            """,
-            (pattern,),
-        )
-        self.conn.execute("INSERT INTO failed_commands(command, error) VALUES(?, ?)", (command, error))
-        self.conn.commit()
-
-    def record_correction(self, original: str, correction: str) -> None:
-        self.conn.execute(
-            "INSERT INTO corrections(original_command, correction) VALUES(?, ?)",
-            (original, correction),
-        )
-        self.conn.commit()
-
-    def learn_from_command(self, command: str) -> None:
-        text = command.lower()
-        if " veut dire " in text:
-            alias, canonical = text.split(" veut dire ", 1)
-            self.remember_alias(alias.replace("quand je dis", "").strip(), canonical.strip())
-        if "mon dossier " in text and " est " in text:
-            alias, path = text.split(" est ", 1)
-            self.remember_path(alias.replace("mon dossier", "").strip(), path.strip())
-
-    def suggest_similar(self, name: str, candidates: Iterable[Path], limit: int = 5) -> list[Path]:
-        needle = name.lower()
-        scored = []
-        for path in candidates:
-            score = sum((Counter(needle) & Counter(path.name.lower())).values())
-            if needle in path.name.lower():
-                score += len(needle)
-            if score:
-                scored.append((score, path))
-        return [p for _, p in sorted(scored, reverse=True)[:limit]]
-
-    def close(self) -> None:
-        self.conn.close()
+    def suggest_alternative(self, failed_command: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT command_text FROM command_stats
+                WHERE success_count > fail_count
+                ORDER BY success_count DESC LIMIT 1
+                """
+            ).fetchone()
+        return f"Essayez une formulation comme : {row[0]}" if row else None

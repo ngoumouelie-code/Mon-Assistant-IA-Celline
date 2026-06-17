@@ -2,181 +2,161 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-from dataclasses import dataclass
-from pathlib import Path
+from threading import Event
 
-import speech_recognition as sr
-
+from ai_planner import HybridAIPlanner
 from file_manager import FileManager
 from learner import Learner
 from listener import Listener
 from speaker import Speaker
 
-
-@dataclass
-class CommandResult:
-    pattern: str
-    message: str
-    success: bool = True
+logger = logging.getLogger(__name__)
 
 
 class CellineAssistant:
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, listening_event: Event | None = None) -> None:
         self.config = config
-        self.name = config.get("assistant_name", "Celline")
         self.wake_word = config.get("wake_word", "dis assistant").lower()
-        self.listener = Listener(config)
-        self.speaker = Speaker(config.get("voice_name", ""), config.get("speech_rate", 175))
-        self.learner = Learner(config.get("database_path", "data/learning.db"))
-        self.files = FileManager(config.get("default_root", "~"))
-        logging.basicConfig(
-            filename=config.get("log_file", "assistant.log"),
-            level=logging.INFO,
-            format="%(asctime)s | %(levelname)s | %(message)s",
+        self.natural_triggers = config.get("natural_triggers", ["bonjour", "salut", "coucou"])
+        self.allow_commands_without_wake = config.get("allow_commands_without_wake", True)
+        self.voice_enabled = config.get("voice_enabled", False)
+        self.tts_enabled = config.get("tts_enabled", False)
+        self.ai_enabled = config.get("ai_planner", {}).get("enabled", True)
+        self.listening_event = listening_event or Event()
+        self.listening_event.set()
+        self.running = True
+        self.message_callback = None
+        self.status_callback = None
+        self.pending_confirmation: str | None = None
+
+        self.listener = Listener(config.get("stt_engine", "google"), config.get("language", "fr-FR")) if self.voice_enabled else None
+        self.speaker = Speaker(config.get("tts_engine", "gtts"), config.get("language", "fr-FR")) if self.tts_enabled else None
+        self.learner = Learner(config.get("database_path", "learning.db"))
+        self.file_manager = FileManager(
+            self.learner,
+            config.get("default_root", "~"),
+            config.get("confirm_deletion", True),
+            config.get("confirm_bulk_ops", True),
         )
+        self.ai_planner = HybridAIPlanner(config.get("ai_planner", {}))
+
+    def set_callbacks(self, message_callback, status_callback) -> None:
+        self.message_callback = message_callback
+        self.status_callback = status_callback
+
+    def send_message(self, sender: str, text: str) -> None:
+        if self.message_callback:
+            self.message_callback(sender, text)
+
+    def set_status(self, status: str, color: str | None = None) -> None:
+        if self.status_callback:
+            self.status_callback(status, color)
+
+    def speak(self, text: str) -> None:
+        self.send_message("assistant", text)
+        self.set_status("parle")
+        if self.speaker:
+            self.speaker.say(text)
+        self.set_status("veille")
+
+    def shutdown(self) -> None:
+        self.running = False
+        logger.info("Arrêt demandé.")
 
     async def run(self) -> None:
-        self.speaker.say(f"{self.name} est prête.")
-        while True:
+        self.speak("Celline est prête. Mode clavier activé. Tapez aide pour voir les commandes.")
+        if not self.voice_enabled:
+            while self.running:
+                await asyncio.sleep(0.2)
+            return
+
+        if not self.listener or not self.listener.microphone:
+            self.speak("Je ne détecte pas de microphone. Utilisez la zone de saisie texte.")
+            while self.running:
+                await asyncio.sleep(0.2)
+            return
+
+        while self.running:
             try:
-                heard = await asyncio.to_thread(self.listener.listen)
-                text = heard.lower()
-                print(f"Vous: {heard}")
-                if self.config.get("activation_mode") == "wake_word" and self.wake_word not in text:
+                if not self.listening_event.is_set():
+                    await asyncio.sleep(0.2)
                     continue
-                command = text.replace(self.wake_word, "", 1).strip()
+
+                self.set_status("écoute")
+                heard = await asyncio.to_thread(self.listener.listen, timeout=4, phrase_time_limit=8)
+                if not heard:
+                    self.set_status("veille")
+                    await asyncio.sleep(0.1)
+                    continue
+
+                self.send_message("user", heard)
+                if any(trigger in heard for trigger in self.natural_triggers) and self.wake_word not in heard:
+                    self.speak("Bonjour. Tapez ou dictez votre commande.")
+                    continue
+
+                command = heard.replace(self.wake_word, "", 1).strip() if self.wake_word in heard else ""
+                if not command and self.allow_commands_without_wake and self.wake_word not in heard:
+                    command = heard.strip()
                 if command:
-                    await self.handle(command)
-            except sr.WaitTimeoutError:
-                continue
-            except sr.UnknownValueError:
-                continue
-            except KeyboardInterrupt:
-                self.speaker.say("Arrêt de Celline.")
+                    await self.handle_command(command)
+                self.set_status("veille")
+            except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logging.exception("Erreur boucle principale")
-                self.speaker.say(f"Erreur: {exc}")
+                logger.error("Erreur assistant: %s", exc, exc_info=True)
+                self.speak("Une erreur s'est produite, je continue.")
+                self.set_status("erreur", "#ff4d6d")
 
-    async def handle(self, command: str) -> None:
-        normalized = self.learner.normalize_text(command)
-        self.learner.learn_from_command(normalized)
-        try:
-            result = await self.execute(normalized)
-            self.learner.record_success(result.pattern)
-            logging.info("COMMAND=%s | OK | %s", command, result.message)
-            self.speaker.say(result.message)
-        except Exception as exc:
-            pattern = self.detect_pattern(normalized)
-            self.learner.record_failure(pattern, command, str(exc))
-            logging.exception("COMMAND=%s | FAIL", command)
-            self.speaker.say(f"Je n'ai pas réussi: {exc}")
-            await self.propose_similar(command)
+    async def handle_command(self, command: str) -> None:
+        lowered = command.lower().strip()
+        if self.pending_confirmation:
+            if lowered in {"oui", "ok", "confirme", "confirmer", "vas-y"}:
+                pending = self.pending_confirmation
+                self.pending_confirmation = None
+                previous = self.file_manager.confirm_deletion
+                self.file_manager.confirm_deletion = False
+                try:
+                    result, message = self.file_manager.execute_command(pending)
+                finally:
+                    self.file_manager.confirm_deletion = previous
+                if result:
+                    self.learner.record_success("command", pending)
+                self.speak(message)
+                return
+            if lowered in {"non", "annule", "annuler", "stop"}:
+                self.pending_confirmation = None
+                self.speak("Action annulée.")
+                return
 
-    async def execute(self, command: str) -> CommandResult:
-        if command.startswith(("non ", "corrige", "correction")):
-            self.learner.record_correction("", command)
-            return CommandResult("correction", "Correction mémorisée.")
+        enhanced = self.learner.improve_command(command)
+        result, message = self.file_manager.execute_command(enhanced)
 
-        if "crée" in command or "cree" in command or "créer" in command:
-            name = self._extract_after(command, ["nommé", "nomme", "dossier"])
-            location = self._extract_after(command, ["sur", "dans"], default=".")
-            return CommandResult("create_folder", self.files.create_folder(name, self.learner.resolve_path_alias(location)))
+        if not result and message == "Commande non reconnue." and self.ai_enabled:
+            self.set_status("réflexion")
+            plan = await asyncio.to_thread(self.ai_planner.plan, enhanced)
+            if plan:
+                result, message = self.file_manager.execute_plan(plan)
+            else:
+                message = "Commande non reconnue. L'IA n'a pas fourni de plan utilisable."
 
-        if "copie toutes les images" in command:
-            src = self._between(command, "de", "dans")
-            dst = self._extract_after(command, ["dans"])
-            return CommandResult("copy_by_type", self.files.copy_by_type(src, dst, "images"))
-
-        if "déplace" in command or "deplace" in command:
-            src = self._between(command, "fichier", "dans") or self._between(command, "dossier", "dans")
-            dst = self._extract_after(command, ["dans"])
-            return CommandResult("move", self.files.move(src, self.learner.resolve_path_alias(dst)))
-
-        if "copie" in command:
-            src = self._between(command, "fichier", "dans") or self._between(command, "dossier", "dans")
-            dst = self._extract_after(command, ["dans"])
-            return CommandResult("copy", self.files.copy(src, self.learner.resolve_path_alias(dst)))
-
-        if "renomme" in command:
-            src = self._between(command, "renomme", "en")
-            dst = self._extract_after(command, ["en"])
-            return CommandResult("rename", self.files.rename(src, dst))
-
-        if "supprime" in command or "efface" in command:
-            permanent = "définitive" in command or "definitive" in command
-            target = self._extract_after(command, ["fichier", "dossier", "supprime", "efface"])
-            if not await self.confirm(f"Confirme-tu la suppression de {target} ?"):
-                return CommandResult("delete_cancelled", "Suppression annulée.")
-            return CommandResult("delete", self.files.delete(target, permanent))
-
-        if "recherche" in command or "cherche" in command:
-            pattern = self._between(command, "fichiers", "dans") or self._extract_after(command, ["fichier", "fichiers"])
-            location = self._extract_after(command, ["dans"], default=".")
-            matches = self.files.search(pattern, self.learner.resolve_path_alias(location))
-            names = ", ".join(p.name for p in matches[:8]) or "aucun résultat"
-            return CommandResult("search", f"{len(matches)} résultat(s): {names}")
-
-        if "ouvre" in command:
-            target = self._extract_after(command, ["fichier", "ouvre"])
-            return CommandResult("open", self.files.open_file(target))
-
-        if "lis" in command or "lire" in command:
-            target = self._extract_after(command, ["fichier", "contenu", "lis"])
-            content = self.files.read_text(target)
-            return CommandResult("read", content or "Le fichier est vide.")
-
-        if "écris" in command or "ecris" in command:
-            target = self._between(command, "dans", ":")
-            content = command.split(":", 1)[-1] if ":" in command else ""
-            return CommandResult("write", self.files.write_text(target, content))
-
-        if "organise" in command or "range" in command:
-            folder = self._extract_after(command, ["dossier"])
-            if not await self.confirm(f"Confirme-tu l'organisation de {folder} par type ?"):
-                return CommandResult("organize_cancelled", "Organisation annulée.")
-            return CommandResult("organize", self.files.organize_by_type(folder))
-
-        if "apprends" in command and "comme" in command:
-            alias, path = command.split("comme", 1)
-            self.learner.remember_path(alias.replace("apprends", "").strip(), path.strip())
-            return CommandResult("learn_path", "Chemin préféré mémorisé.")
-
-        raise ValueError("Commande non reconnue.")
-
-    async def confirm(self, question: str) -> bool:
-        self.speaker.say(question)
-        try:
-            answer = (await asyncio.to_thread(self.listener.listen)).lower()
-            return any(word in answer for word in ["oui", "confirme", "vas-y", "d'accord"])
-        except Exception:
-            return False
-
-    async def propose_similar(self, command: str) -> None:
-        words = [w for w in re.findall(r"[\w.-]+", command) if "." in w or len(w) > 4]
-        if not words:
+        if result == "exit":
+            self.speak(message)
+            self.shutdown()
             return
-        candidates = [p for p in Path.home().rglob("*") if p.is_file()][:2000]
-        suggestions = self.learner.suggest_similar(words[-1], candidates)
-        if suggestions:
-            self.speaker.say("Fichiers similaires trouvés: " + ", ".join(p.name for p in suggestions))
 
-    def detect_pattern(self, command: str) -> str:
-        for key in ["crée", "copie", "déplace", "renomme", "supprime", "recherche", "ouvre", "lis", "organise"]:
-            if key in command:
-                return key
-        return "unknown"
+        if result == "confirm":
+            self.pending_confirmation = enhanced
+            self.speak(message)
+            self.speak("Tapez oui pour confirmer ou non pour annuler.")
+            return
 
-    def _extract_after(self, text: str, markers: list[str], default: str = "") -> str:
-        for marker in markers:
-            if marker in text:
-                value = text.split(marker, 1)[1]
-                value = re.split(r"\b(sur|dans|avec|par type)\b", value)[0] if marker not in ["sur", "dans", "en"] else value
-                return value.strip(' ."\'')
-        return default
+        if result:
+            self.learner.record_success("command", enhanced)
+            self.speak(message)
+            return
 
-    def _between(self, text: str, start: str, end: str) -> str:
-        if start in text and end in text:
-            return text.split(start, 1)[1].split(end, 1)[0].strip(' ."\'')
-        return ""
+        self.learner.record_failure("command", enhanced)
+        self.speak(f"Je n'ai pas pu exécuter cette commande. {message}")
+        alternative = self.learner.suggest_alternative(enhanced)
+        if alternative:
+            self.speak(alternative)
